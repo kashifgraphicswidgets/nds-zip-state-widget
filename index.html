@@ -1,0 +1,454 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>NDS State and ZIP Code Validation</title>
+<!-- Official Jotform Custom Widget API (absolute https URL so it also loads when testing from file://) -->
+<script src="https://js.jotform.com/JotFormCustomWidget.min.js"></script>
+<style>
+  :root {
+    --nds: #00504F;          /* NDS brand primary */
+    --nds-dark: #003837;
+    --nds-tint: #E6F2F1;
+    --text: #1d2b2b;
+    --muted: #5a6a6a;
+    --border: #9db3b2;
+    --err: #B3261E;   --err-bg: #FDECEA;
+    --warn: #7A4A00;  --warn-bg: #FFF4E0;
+    --info: #3d4a4a;  --info-bg: #F1F4F4;
+  }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  html, body { margin: 0; background: #fff; }
+  body { font-family: "Helvetica Neue", Arial, sans-serif; color: var(--text); font-size: 15px; line-height: 1.45; }
+  #app { padding: 2px 2px 8px; }
+  .row { display: flex; gap: 16px; flex-wrap: wrap; }
+  .col { flex: 1 1 200px; min-width: 0; }
+  label.lbl { display: block; font-weight: 600; margin-bottom: 6px; }
+  select, input[type=text] {
+    width: 100%; padding: 11px 12px; font-size: 16px; /* 16px prevents iOS zoom */
+    color: var(--text); background: #fff; border: 1px solid var(--border); border-radius: 6px;
+  }
+  select:focus, input[type=text]:focus, button:focus-visible, input[type=checkbox]:focus-visible {
+    outline: 3px solid rgba(0,80,79,.35); outline-offset: 1px; border-color: var(--nds);
+  }
+  /* Error styling is only applied via .invalid (never on first load) */
+  .invalid { border-color: var(--err) !important; border-width: 2px; }
+  #msg { margin-top: 12px; padding: 10px 12px; border-radius: 6px; border-left: 4px solid; }
+  #msg.error   { background: var(--err-bg);  color: var(--err);  border-color: var(--err); }
+  #msg.success { background: var(--nds-tint); color: var(--nds-dark); border-color: var(--nds); }
+  #msg.warn    { background: var(--warn-bg); color: var(--warn); border-color: #c77a00; }
+  #msg.pending { background: var(--info-bg); color: var(--info); border-color: #8a9a9a; }
+  #msg .ico { font-weight: 700; margin-right: 6px; }
+  #actions { margin-top: 4px; }
+  #actions button {
+    margin: 8px 8px 0 0; padding: 9px 14px; font-size: 14px; font-weight: 600; cursor: pointer;
+    color: var(--nds); background: #fff; border: 1.5px solid var(--nds); border-radius: 6px;
+  }
+  #actions button.primary { color: #fff; background: var(--nds); }
+  #actions button:hover { background: var(--nds-tint); }
+  #actions button.primary:hover { background: var(--nds-dark); }
+  #manualWrap { display: flex; gap: 8px; align-items: flex-start; margin-top: 12px; font-size: 14px; color: var(--muted); }
+  #manualWrap input { margin-top: 3px; width: 18px; height: 18px; accent-color: var(--nds); flex: none; }
+  /* Debug panel: shown only when testing outside Jotform or with ?debug=1 */
+  #debug { margin-top: 16px; padding: 10px; border: 1px dashed var(--border); border-radius: 6px; font-size: 12px; background: #fafafa; }
+  #debug pre { white-space: pre-wrap; word-break: break-all; margin: 6px 0; }
+  @media (max-width: 480px) { .row { gap: 12px; } .col { flex-basis: 100%; } }
+</style>
+</head>
+<body>
+<div id="app">
+  <div class="row">
+    <div class="col">
+      <label class="lbl" for="state">State</label>
+      <select id="state" autocomplete="address-level1" aria-describedby="msg" aria-required="true">
+        <option value="">Select your state</option>
+      </select>
+    </div>
+    <div class="col">
+      <label class="lbl" for="zip">ZIP Code</label>
+      <!-- type=text (not number) so leading zeros such as 08835 are preserved -->
+      <input type="text" id="zip" inputmode="numeric" pattern="[0-9]{5}" maxlength="5"
+             autocomplete="postal-code" placeholder="5-digit ZIP" aria-describedby="msg" aria-required="true">
+    </div>
+  </div>
+
+  <div id="msg" role="status" aria-live="polite" hidden></div>
+  <div id="actions"></div>
+
+  <label id="manualWrap" for="manualChk" hidden>
+    <input type="checkbox" id="manualChk">
+    <span>I could not verify automatically, but I confirm that my state and ZIP code are correct.</span>
+  </label>
+
+  <div id="debug" hidden>
+    <strong>Debug (local testing only)</strong>
+    <pre id="debugOut"></pre>
+    <button type="button" id="debugSubmit">Simulate Jotform submit</button>
+    <pre id="debugSubmitOut"></pre>
+  </div>
+</div>
+
+<script>
+(function () {
+  "use strict";
+
+  /* ------------------------------------------------------------------ *
+   * Constants
+   * ------------------------------------------------------------------ */
+  var API_BASE = "https://api.zippopotam.us/us/"; // ONLY the 5-digit ZIP is ever sent here
+  var TIMEOUT_MS = 8000;                           // lookup timeout
+  var DEBOUNCE_MS = 300;                           // delay before the API call after typing stops
+
+  var STATES = {
+    AL:"Alabama",AK:"Alaska",AZ:"Arizona",AR:"Arkansas",CA:"California",CO:"Colorado",CT:"Connecticut",
+    DE:"Delaware",DC:"District of Columbia",FL:"Florida",GA:"Georgia",HI:"Hawaii",ID:"Idaho",IL:"Illinois",
+    IN:"Indiana",IA:"Iowa",KS:"Kansas",KY:"Kentucky",LA:"Louisiana",ME:"Maine",MD:"Maryland",
+    MA:"Massachusetts",MI:"Michigan",MN:"Minnesota",MS:"Mississippi",MO:"Missouri",MT:"Montana",
+    NE:"Nebraska",NV:"Nevada",NH:"New Hampshire",NJ:"New Jersey",NM:"New Mexico",NY:"New York",
+    NC:"North Carolina",ND:"North Dakota",OH:"Ohio",OK:"Oklahoma",OR:"Oregon",PA:"Pennsylvania",
+    RI:"Rhode Island",SC:"South Carolina",SD:"South Dakota",TN:"Tennessee",TX:"Texas",UT:"Utah",
+    VT:"Vermont",VA:"Virginia",WA:"Washington",WV:"West Virginia",WI:"Wisconsin",WY:"Wyoming"
+  };
+
+  /* Validation state machine statuses */
+  var EMPTY = "EMPTY", INCOMPLETE = "INCOMPLETE", PENDING = "PENDING", VERIFIED = "VERIFIED",
+      MISMATCH = "MISMATCH", UNRECOGNIZED = "UNRECOGNIZED", LOOKUP_FAILED = "LOOKUP_FAILED",
+      UNVERIFIED_MANUAL = "UNVERIFIED_MANUAL";
+
+  /* ------------------------------------------------------------------ *
+   * DOM references
+   * ------------------------------------------------------------------ */
+  var $ = function (id) { return document.getElementById(id); };
+  var appEl = $("app"), stateEl = $("state"), zipEl = $("zip"), msgEl = $("msg"), actEl = $("actions"),
+      manualWrap = $("manualWrap"), manualChk = $("manualChk"),
+      debugBox = $("debug"), debugOut = $("debugOut"), debugSubmit = $("debugSubmit"), debugSubmitOut = $("debugSubmitOut");
+
+  var hasJF = typeof window.JFCustomWidget !== "undefined";
+  var jfReady = false;
+
+  /* ------------------------------------------------------------------ *
+   * State
+   * ------------------------------------------------------------------ */
+  var st = {
+    status: EMPTY,
+    lookup: null,          // [{abbr, name}] returned by the API for the validated ZIP
+    verifiedKey: "",       // "STATE|ZIP" that the current VERIFIED/MISMATCH result belongs to
+    submitAttempted: false // errors for empty/incomplete fields are shown only after this is true
+  };
+  var reqId = 0;           // incremented on EVERY input change and EVERY new lookup => stale results are discarded
+  var controller = null;   // AbortController of the in-flight request (if supported)
+  var debounceTimer = null, timeoutTimer = null;
+  var zipCache = {};       // successful lookups only: zip -> [{abbr,name}] | "NOT_FOUND"
+
+  Object.keys(STATES).forEach(function (abbr) {
+    var o = document.createElement("option");
+    o.value = abbr; o.textContent = STATES[abbr];
+    stateEl.appendChild(o);
+  });
+
+  /* ------------------------------------------------------------------ *
+   * Helpers
+   * ------------------------------------------------------------------ */
+  function currentKey() { return stateEl.value + "|" + zipEl.value; }
+
+  function cancelInFlight() {
+    // Invalidate any pending timer / request so that its result can never be applied.
+    reqId++;
+    clearTimeout(debounceTimer); debounceTimer = null;
+    clearTimeout(timeoutTimer);  timeoutTimer = null;
+    if (controller) { try { controller.abort(); } catch (e) {} controller = null; }
+  }
+
+  /* Retire a request token. Returns true only if `myId` is still the active request.
+   * Called exactly once when a request finishes (success, failure or timeout). Afterwards that request's
+   * id is stale, so ANY late callback from it (even if abort() was ignored or AbortController is missing)
+   * fails the `myId !== reqId` guard and can never touch the widget again. */
+  function settle(myId) {
+    if (myId !== reqId) return false;          // not the active request => caller must ignore its result
+    reqId++;                                   // retire this token
+    clearTimeout(timeoutTimer); timeoutTimer = null;
+    var c = controller; controller = null;
+    if (c) { try { c.abort(); } catch (e) {} } // best effort; correctness does not depend on it
+    return true;
+  }
+
+  function snapshot() {
+    // Values ALWAYS come from the live inputs + latest validation result.
+    var keepLookup = (st.status === VERIFIED || st.status === MISMATCH) && st.lookup && st.verifiedKey === currentKey();
+    var lookup = keepLookup ? st.lookup : [];
+    return {
+      state: stateEl.value,
+      state_name: STATES[stateEl.value] || "",
+      zip: zipEl.value,
+      validation_status: st.status,
+      lookup_states: lookup.map(function (p) { return p.abbr; }),
+      lookup_state_names: lookup.map(function (p) { return p.name; }),
+      manually_verified: st.status === UNVERIFIED_MANUAL
+    };
+  }
+
+  /* Defense in depth: re-check, from the live inputs, whether the current status may be submitted. */
+  function isSubmittable() {
+    if (st.status === UNVERIFIED_MANUAL) {
+      return /^\d{5}$/.test(zipEl.value) && !!STATES[stateEl.value] && manualChk.checked;
+    }
+    if (st.status === VERIFIED) {
+      return st.verifiedKey === currentKey() && !!st.lookup &&
+             st.lookup.some(function (p) { return p.abbr === stateEl.value; });
+    }
+    return false; // EMPTY, INCOMPLETE, PENDING, MISMATCH, UNRECOGNIZED, LOOKUP_FAILED
+  }
+
+  /* ------------------------------------------------------------------ *
+   * Sending data to Jotform
+   * ------------------------------------------------------------------ */
+  function publish() {
+    // sendData(): per Jotform docs, `value` must be a string. We send a JSON string.
+    // Jotform docs: `valid` must always be passed so Jotform can enforce "Required"; if valid is false the
+    // field fails the required check. We also send an EMPTY value until the combination is submittable,
+    // so Jotform's own required check (which looks at emptiness) fails as well.
+    if (hasJF && jfReady) {
+      var good = isSubmittable();
+      try { JFCustomWidget.sendData({ valid: good, value: good ? JSON.stringify(snapshot()) : "" }); } catch (e) {}
+    }
+  }
+
+  /* ------------------------------------------------------------------ *
+   * Input handling  (every change immediately invalidates the old result)
+   * ------------------------------------------------------------------ */
+  function onInputChange() {
+    cancelInFlight();
+    st.lookup = null; st.verifiedKey = "";
+    manualChk.checked = false;
+
+    var s = stateEl.value, z = zipEl.value;
+    if (!s && !z) st.status = EMPTY;
+    else if (!s || !/^\d{5}$/.test(z)) st.status = INCOMPLETE;
+    else {
+      st.status = PENDING; // set synchronously: submit is blocked from this very moment
+      var myId = reqId;
+      debounceTimer = setTimeout(function () { if (myId === reqId) startLookup(); }, DEBOUNCE_MS);
+    }
+    render(); publish();
+  }
+
+  /* ------------------------------------------------------------------ *
+   * ZIP lookup
+   * ------------------------------------------------------------------ */
+  function parsePlaces(data) {
+    // Validate response structure; inspect ALL places and collect the unique states.
+    if (!data || !Array.isArray(data.places) || data.places.length === 0) throw new Error("bad structure");
+    var seen = {}, out = [];
+    data.places.forEach(function (p) {
+      var abbr = p && typeof p["state abbreviation"] === "string" ? p["state abbreviation"].toUpperCase() : "";
+      if (!/^[A-Z]{2}$/.test(abbr)) throw new Error("bad state");
+      if (!seen[abbr]) {
+        seen[abbr] = true;
+        out.push({ abbr: abbr, name: STATES[abbr] || (typeof p.state === "string" ? p.state : abbr) });
+      }
+    });
+    return out;
+  }
+
+  function startLookup() {
+    var myId = ++reqId;                  // this request now owns the "latest" token
+    var zip = zipEl.value, key = currentKey();
+    clearTimeout(timeoutTimer);
+    if (controller) { try { controller.abort(); } catch (e) {} controller = null; }
+
+    st.status = PENDING; st.lookup = null; st.verifiedKey = "";
+    manualChk.checked = false;
+    render(); publish();
+
+    if (Object.prototype.hasOwnProperty.call(zipCache, zip)) {
+      applyResult(myId, key, zipCache[zip]);
+      return;
+    }
+
+    var localController = typeof AbortController !== "undefined" ? new AbortController() : null;
+    controller = localController;
+    timeoutTimer = setTimeout(function () {
+      // Timeout: fail() retires this request's token first, so a late response can never be applied.
+      if (myId === reqId && localController) { try { localController.abort(); } catch (e) {} }
+      fail(myId);
+    }, TIMEOUT_MS);
+
+    var opts = localController ? { signal: localController.signal } : {};
+    fetch(API_BASE + encodeURIComponent(zip), opts)
+      .then(function (res) {
+        if (myId !== reqId) return null;                 // superseded
+        if (res.status === 404) return "NOT_FOUND";      // unknown ZIP
+        if (!res.ok) throw new Error("HTTP " + res.status);
+        return res.json().then(parsePlaces);             // invalid JSON/structure => throws => LOOKUP_FAILED
+      })
+      .then(function (result) {
+        if (result === null || myId !== reqId) return;   // stale / timed-out / superseded: ignore
+        zipCache[zip] = result;                          // only successful answers from the ACTIVE request are cached
+        applyResult(myId, key, result);
+      })
+      .catch(function () { fail(myId); });
+  }
+
+  function applyResult(myId, key, result) {
+    // Accept the result only if it belongs to the latest request AND the latest state+ZIP combination.
+    if (myId !== reqId || key !== currentKey()) return;
+    if (!settle(myId)) return;           // retire the token: duplicate/late callbacks are now ignored
+    if (result === "NOT_FOUND") {
+      st.status = UNRECOGNIZED; st.lookup = null; st.verifiedKey = "";
+    } else {
+      st.lookup = result; st.verifiedKey = key;
+      st.status = result.some(function (p) { return p.abbr === stateEl.value; }) ? VERIFIED : MISMATCH;
+    }
+    render(); publish();
+  }
+
+  function fail(myId) {
+    if (!settle(myId)) return;            // stale (superseded, changed input, already timed out): ignore silently
+    st.status = LOOKUP_FAILED; st.lookup = null; st.verifiedKey = "";
+    render(); publish();
+  }
+
+  /* ------------------------------------------------------------------ *
+   * Rendering
+   * ------------------------------------------------------------------ */
+  function setMessage(kind, icon, label, text) {
+    msgEl.hidden = !text;
+    msgEl.className = kind || "";
+    msgEl.setAttribute("role", kind === "error" ? "alert" : "status");
+    msgEl.textContent = "";
+    if (!text) return;
+    var i = document.createElement("span"); i.className = "ico"; i.setAttribute("aria-hidden", "true"); i.textContent = icon;
+    var b = document.createElement("strong"); b.textContent = label + " ";
+    msgEl.appendChild(i); msgEl.appendChild(b); msgEl.appendChild(document.createTextNode(text));
+  }
+
+  function addAction(label, fn, primary) {
+    var b = document.createElement("button");
+    b.type = "button"; b.textContent = label; if (primary) b.className = "primary";
+    b.addEventListener("click", fn);       // new element each render => no duplicate listeners
+    actEl.appendChild(b);
+  }
+
+  function namesJoined(list) { return list.map(function (p) { return p.name; }).join(" or "); }
+
+  function render() {
+    var s = st.status, zip = zipEl.value, att = st.submitAttempted, sel = stateEl.value;
+    actEl.textContent = "";
+
+    if (s === EMPTY || s === INCOMPLETE) {
+      if (att) setMessage("error", "✕", "Required.", "Please select your state and enter a 5-digit ZIP code.");
+      else setMessage("", "", "", "");
+    } else if (s === PENDING) {
+      setMessage("pending", "…", "Verifying", "your ZIP code…");
+    } else if (s === VERIFIED) {
+      setMessage("success", "✓", "Verified.", "ZIP code " + zip + " is in " + STATES[sel] + ".");
+    } else if (s === MISMATCH) {
+      setMessage("error", "✕", "State and ZIP code do not match.",
+        "You selected " + STATES[sel] + ", but ZIP code " + zip + " appears to belong to " + namesJoined(st.lookup) + ".");
+      st.lookup.forEach(function (p) {
+        if (STATES[p.abbr]) {   // offer a correction only for states available in the dropdown; user must click
+          addAction("Change state to " + p.name, function () {
+            stateEl.value = p.abbr; onInputChange(); stateEl.focus();   // revalidates; never auto-VERIFIED
+          }, true);
+        }
+      });
+      addAction("Edit ZIP code", function () { zipEl.focus(); zipEl.select(); });
+    } else if (s === UNRECOGNIZED) {
+      setMessage("error", "✕", "ZIP code not recognized.", "We could not find ZIP code " + zip + ". Please check the number and try again.");
+      addAction("Edit ZIP code", function () { zipEl.focus(); zipEl.select(); }, true);
+    } else if (s === LOOKUP_FAILED) {
+      setMessage("warn", "!", "Verification unavailable.",
+        "Automatic ZIP code verification is temporarily unavailable. You can retry, or confirm your information manually below.");
+      addAction("Retry", function () { cancelInFlight(); startLookup(); }, true);
+    } else if (s === UNVERIFIED_MANUAL) {
+      setMessage("warn", "!", "Not automatically verified.", "You confirmed that your state and ZIP code are correct.");
+    }
+
+    manualWrap.hidden = !(s === LOOKUP_FAILED || s === UNVERIFIED_MANUAL);
+    manualChk.checked = (s === UNVERIFIED_MANUAL);
+
+    // Error indicators only after a result/attempt - never on first load.
+    var stateBad = s === MISMATCH || (att && !sel);
+    var zipBad = s === MISMATCH || s === UNRECOGNIZED || (att && !/^\d{5}$/.test(zip));
+    stateEl.classList.toggle("invalid", stateBad); stateEl.setAttribute("aria-invalid", stateBad ? "true" : "false");
+    zipEl.classList.toggle("invalid", zipBad);     zipEl.setAttribute("aria-invalid", zipBad ? "true" : "false");
+
+    updateDebug();
+  }
+
+  /* ------------------------------------------------------------------ *
+   * Manual verification (only reachable from LOOKUP_FAILED, only by explicit checkbox)
+   * ------------------------------------------------------------------ */
+  manualChk.addEventListener("change", function () {
+    if (manualChk.checked && st.status === LOOKUP_FAILED) st.status = UNVERIFIED_MANUAL;
+    else if (!manualChk.checked && st.status === UNVERIFIED_MANUAL) st.status = LOOKUP_FAILED;
+    else manualChk.checked = (st.status === UNVERIFIED_MANUAL);
+    render(); publish();
+  });
+
+  /* ------------------------------------------------------------------ *
+   * Submit handling (shared by Jotform and the local debug button)
+   * ------------------------------------------------------------------ */
+  function handleSubmit() {
+    st.submitAttempted = true;
+    // If a debounce timer is still waiting, status is already PENDING => blocked.
+    var ok = isSubmittable();
+    render();
+    return { valid: ok, value: JSON.stringify(snapshot()) };
+  }
+
+  /* ------------------------------------------------------------------ *
+   * Debug panel (outside Jotform or ?debug=1)
+   * ------------------------------------------------------------------ */
+  var debugOn = !hasJF || /[?&]debug=1/.test(location.search);
+  function updateDebug() {
+    if (!debugOn) return;
+    debugBox.hidden = false;
+    debugOut.textContent = JSON.stringify(snapshot(), null, 2);
+  }
+  debugSubmit.addEventListener("click", function () {
+    debugSubmitOut.textContent = "sendSubmit(" + JSON.stringify(handleSubmit(), null, 2) + ")";
+  });
+
+  /* ------------------------------------------------------------------ *
+   * Wire up inputs (each listener attached exactly once)
+   * ------------------------------------------------------------------ */
+  stateEl.addEventListener("change", onInputChange);
+  zipEl.addEventListener("input", function () {
+    var cleaned = zipEl.value.replace(/\D/g, "").slice(0, 5);   // digits only, max 5, leading zeros kept (string)
+    if (cleaned !== zipEl.value) zipEl.value = cleaned;
+    onInputChange();
+  });
+
+  /* ------------------------------------------------------------------ *
+   * Jotform Custom Widget integration (documented API only:
+   * subscribe("ready"/"submit"), sendData, sendSubmit, requestFrameResize)
+   * ------------------------------------------------------------------ */
+  function resizeFrame() {
+    if (hasJF && jfReady) {
+      try { JFCustomWidget.requestFrameResize({ height: appEl.offsetHeight + 12 }); } catch (e) {}
+    }
+  }
+  if (typeof ResizeObserver !== "undefined") new ResizeObserver(resizeFrame).observe(appEl);
+  window.addEventListener("load", resizeFrame);
+
+  if (hasJF) {
+    // Always subscribe to "ready" first and put widget code in its callback (Jotform best practice).
+    JFCustomWidget.subscribe("ready", function () {
+      jfReady = true;
+      // Registered once, inside ready. One sendSubmit per submit event, using the CURRENT values.
+      // NOTE: Jotform only enforces `valid:false` when this widget field is marked Required in the Form Builder.
+      JFCustomWidget.subscribe("submit", function () {
+        JFCustomWidget.sendSubmit(handleSubmit());
+      });
+      resizeFrame(); publish();
+    });
+  }
+
+  render();
+})();
+</script>
+</body>
+</html>
